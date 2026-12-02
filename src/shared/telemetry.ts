@@ -1,3 +1,5 @@
+import { CSRF_FAILURE_CODES, type CsrfFailure } from "./csrf-errors";
+
 /**
  * Operational telemetry is an allowlisted record of observations, not a
  * transcript, trace of a private identity, or evidence of a later host action.
@@ -122,6 +124,14 @@ function publish(record: Record<string, string | number | null>): void {
   } catch {
     // Observability must not change the operation's authoritative outcome.
   }
+}
+
+const CSRF_FAILURES: ReadonlySet<string> = new Set(CSRF_FAILURE_CODES);
+
+/** Report only the fixed OAuth rejection category, never request contents. */
+export function emitOAuthCsrfFailure(reason: CsrfFailure): void {
+  if (!CSRF_FAILURES.has(reason)) return;
+  publish({ kind: "oauth_csrf", reason });
 }
 
 /** A fresh, nonpersistent request correlation token, never a user identity. */

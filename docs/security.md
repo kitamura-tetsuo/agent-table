@@ -211,3 +211,47 @@ provider delivery requires a separately authorized signed, synthetic-only
 opt-in rollout with reviewed providers, secret controls, quotas, monitoring
 and immediate rollback. No production deployment or Events activation is
 part of this work.
+
+## OAuth consent CSRF diagnostics
+
+An authenticated browser's `POST /authorize` returns HTTP 403 with a stable
+reason code when the existing CSRF checks fail. The plain-text response keeps
+`Cache-Control: no-store` and the `CSRF validation failed` prefix, for example:
+
+```text
+CSRF validation failed [CSRF_COOKIE_MISSING].
+Restart the connection flow from your agent in the same browser and approve the newly opened page.
+```
+
+| Code | Observed failure |
+| --- | --- |
+| `CSRF_SCHEME_INVALID` | The shared origin check rejects the request scheme; only HTTPS and the existing HTTP loopback exceptions are accepted. |
+| `CSRF_ORIGIN_MISSING` | The `Origin` header is absent or empty. |
+| `CSRF_ORIGIN_NULL` | The browser sent the literal `Origin: null`. |
+| `CSRF_ORIGIN_MISMATCH` | The supplied Origin differs from the request origin. |
+| `CSRF_CROSS_SITE` | Fetch Metadata identifies a cross-site submission. |
+| `CSRF_COOKIE_MISSING` | The OAuth CSRF cookie is absent. |
+| `CSRF_COOKIE_INVALID` | The cookie is duplicated or fails the existing token-format check. |
+| `CSRF_TOKEN_MISSING` | The form token is absent or empty. |
+| `CSRF_TOKEN_INVALID` | The form token fails the existing token-format check. |
+| `CSRF_TOKEN_MISMATCH` | The valid-format form and cookie tokens differ. |
+
+The response reports the first failed check: scheme/Origin/Fetch Metadata,
+then cookie presence/format, then form-token presence/format/equality. Missing
+cookies do not establish expiry; blocking, missing storage and other causes
+remain possible. Guest validation still runs first inside the consent handler.
+A missing/invalid guest session retains HTTP 401. Oversized Cookie headers are
+rejected earlier by the public ingress limit with HTTP 413; the handler itself
+also refuses them as an invalid guest. The canonical authorization-origin guard
+retains HTTP 400 before
+the shared scheme check. These guards are not bypassed to obtain a diagnostic.
+An absent `Sec-Fetch-Site` remains acceptable when the other checks succeed.
+
+The same fixed category is emitted as an `agent-table.telemetry.v1` record with
+`kind: "oauth_csrf"` and `reason`. Runtime validation drops unrecognized reasons;
+logging failures do not affect the denial. Responses and these diagnostic
+records contain no actual Origin, cookie/token values, consent handles, guest
+identities, authorization URLs or request bodies. Only OAuth consent responses
+use the detailed codes; the other browser routes retain their existing response
+contract. This diagnostic change preserves the CSRF checks and does not identify
+or repair a particular client's connection failure by itself.
