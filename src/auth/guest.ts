@@ -8,6 +8,7 @@ import {
   guestChallengeConfiguration,
   verifyGuestChallenge,
 } from "../shared/admission";
+import type { CsrfFailure } from "../shared/csrf-errors";
 import { randomBase64Url } from "../shared/random";
 import { connectionsPage } from "../web/connections";
 import { guestPage } from "../web/guest";
@@ -77,12 +78,20 @@ function allowedScheme(request: Request): boolean {
   );
 }
 
+/** Explain the first failed check without exposing request header values. */
+export function sameOriginPostFailure(request: Request): CsrfFailure | null {
+  if (!allowedScheme(request)) return "CSRF_SCHEME_INVALID";
+  const origin = request.headers.get("Origin");
+  if (!origin) return "CSRF_ORIGIN_MISSING";
+  if (origin === "null") return "CSRF_ORIGIN_NULL";
+  if (origin !== new URL(request.url).origin) return "CSRF_ORIGIN_MISMATCH";
+  if (request.headers.get("Sec-Fetch-Site") === "cross-site")
+    return "CSRF_CROSS_SITE";
+  return null;
+}
+
 export function sameOriginPost(request: Request): boolean {
-  return (
-    allowedScheme(request) &&
-    request.headers.get("Origin") === new URL(request.url).origin &&
-    request.headers.get("Sec-Fetch-Site") !== "cross-site"
-  );
+  return sameOriginPostFailure(request) === null;
 }
 
 function sameToken(left: string, right: string): boolean {

@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
 import {
+  emitOAuthCsrfFailure,
   emitOperationalEvent,
   recordFutureMetric,
   unobservedProgress,
@@ -107,5 +108,33 @@ describe("allowlisted Worker operational telemetry", () => {
       reason: "slow_consumer",
       durationMs: 5,
     });
+  });
+});
+
+describe("OAuth CSRF telemetry", () => {
+  it("publishes only a fixed allowlisted reason", () => {
+    const captured: unknown[] = [];
+    vi.spyOn(console, "log").mockImplementation((value) => {
+      captured.push(value);
+    });
+    emitOAuthCsrfFailure(
+      "private-request-cookie-sentinel" as "CSRF_COOKIE_MISSING",
+    );
+    expect(captured).toEqual([]);
+    emitOAuthCsrfFailure("CSRF_COOKIE_MISSING");
+    expect(captured).toEqual([
+      {
+        schema: "agent-table.telemetry.v1",
+        kind: "oauth_csrf",
+        reason: "CSRF_COOKIE_MISSING",
+      },
+    ]);
+  });
+
+  it("does not throw when the logging sink fails", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {
+      throw Error("Synthetic log sink failure");
+    });
+    expect(() => emitOAuthCsrfFailure("CSRF_ORIGIN_NULL")).not.toThrow();
   });
 });

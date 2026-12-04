@@ -17,12 +17,14 @@ import {
   CONNECTION_SCOPES,
   isConnectionScope,
 } from "../shared/auth";
+import type { CsrfFailure } from "../shared/csrf-errors";
 import { randomBase64Url } from "../shared/random";
+import { emitOAuthCsrfFailure } from "../shared/telemetry";
 import {
   browserCredential,
   readBoundedForm,
   resolveBrowserGuest,
-  sameOriginPost,
+  sameOriginPostFailure,
   sessionCookie,
 } from "./guest";
 import {
@@ -248,12 +250,20 @@ function escapeHtml(value: string): string {
   );
 }
 
-function cookieValue(request: Request, name: string): string | null {
+function oauthCsrfFailure(request: Request, token: string): CsrfFailure | null {
   const header = request.headers.get("Cookie") ?? "";
-  if (header.length > 8192) return null;
+  if (header.length > 8192) return "CSRF_COOKIE_INVALID";
   const entries = header.split(";").map((piece) => piece.trim());
-  const matches = entries.filter((piece) => piece.startsWith(`${name}=`));
-  return matches.length === 1 ? matches[0].slice(name.length + 1) : null;
+  const matches = entries.filter((piece) =>
+    piece.startsWith(`${CSRF_COOKIE}=`),
+  );
+  if (matches.length === 0) return "CSRF_COOKIE_MISSING";
+  if (matches.length !== 1) return "CSRF_COOKIE_INVALID";
+  const cookie = matches[0].slice(CSRF_COOKIE.length + 1);
+  if (!CSRF.test(cookie)) return "CSRF_COOKIE_INVALID";
+  if (!token) return "CSRF_TOKEN_MISSING";
+  if (!CSRF.test(token)) return "CSRF_TOKEN_INVALID";
+  return equalCsrf(token, cookie) ? null : "CSRF_TOKEN_MISMATCH";
 }
 
 function equalCsrf(a: string, b: string): boolean {
@@ -339,6 +349,14 @@ function safeError(message: string, status: number): Response {
   });
 }
 
+function csrfError(reason: CsrfFailure): Response {
+  emitOAuthCsrfFailure(reason);
+  return safeError(
+    `CSRF validation failed [${reason}].\nRestart the connection flow from your agent in the same browser and approve the newly opened page.`,
+    403,
+  );
+}
+
 /**
  * The library owns client validation and browser-bound one-use consent handles.
  * GuestDO owns identity and grant creation; neither client metadata nor form
@@ -393,8 +411,8 @@ export async function handleAuthorize(
       );
     }
 
-    if (!sameOriginPost(request))
-      return safeError("CSRF validation failed", 403);
+    const originFailure = sameOriginPostFailure(request);
+    if (originFailure) return csrfError(originFailure);
     const form = await readBoundedForm(request);
     if (!form || request.headers.get("Content-Length") === "0") {
       return safeError("Invalid consent", 400);
@@ -409,14 +427,8 @@ export async function handleAuthorize(
     ]);
     if ([...form.keys()].some((key) => !allowedKeys.has(key)))
       return safeError("Invalid consent", 400);
-    if (
-      !equalCsrf(
-        form.get("csrf") ?? "",
-        cookieValue(request, CSRF_COOKIE) ?? "",
-      )
-    ) {
-      return safeError("CSRF validation failed", 403);
-    }
+    const tokenFailure = oauthCsrfFailure(request, form.get("csrf") ?? "");
+    if (tokenFailure) return csrfError(tokenFailure);
     const handle = form.get("handle") ?? "";
     const decision = form.get("decision");
     if (decision === "deny") {

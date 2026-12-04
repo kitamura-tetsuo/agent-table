@@ -1,10 +1,14 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { sameOriginPost, sameOriginPostFailure } from "../../src/auth/guest";
 import {
   canonicalMcpResource,
   classifyOAuthGrant,
+  handleAuthorize,
 } from "../../src/auth/provider";
+
+afterEach(() => vi.restoreAllMocks());
 
 const ORIGIN = "http://localhost:8787";
 const RESOURCE = `${ORIGIN}/mcp`;
@@ -788,5 +792,359 @@ describe("real authorization code and guest-grant flow", () => {
       browser.session.secret,
     );
     expect(grants).toEqual([]);
+  });
+});
+
+async function csrfConsentFixture(clientId: string) {
+  const browser = await withBrowserGuest();
+  const { url, verifier } = await start(clientId);
+  const response = await exports.default.fetch(url, {
+    headers: { Cookie: browser.cookie },
+  });
+  expect(response.status).toBe(200);
+  const html = await response.text();
+  const field = (name: string) => {
+    const value = new RegExp(
+      `name="${name}" type="hidden" value="([^"]+)"`,
+    ).exec(html)?.[1];
+    if (!value) throw Error(`Consent form missing ${name}`);
+    return value;
+  };
+  const csrf = field("csrf");
+  const body = new URLSearchParams({
+    handle: field("handle"),
+    csrf,
+    guest_id: field("guest_id"),
+    binding: field("binding"),
+    decision: "approve",
+    scope: "tables:read",
+  });
+  const cookies = response.headers
+    .getSetCookie()
+    .map((line) => line.split(";")[0]);
+  const headers = new Headers({
+    Origin: ORIGIN,
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/x-www-form-urlencoded",
+    Cookie: [browser.cookie, ...cookies].join("; "),
+  });
+  return { browser, clientId, verifier, csrf, headers, body };
+}
+
+type CsrfConsentFixture = Awaited<ReturnType<typeof csrfConsentFixture>>;
+
+function replaceCsrfCookie(fixture: CsrfConsentFixture, value: string | null) {
+  const cookies = (fixture.headers.get("Cookie") ?? "")
+    .split("; ")
+    .filter((cookie) => !cookie.startsWith("__Host-agent_table_oauth_csrf="));
+  if (value !== null) cookies.push(`__Host-agent_table_oauth_csrf=${value}`);
+  fixture.headers.set("Cookie", cookies.join("; "));
+}
+
+describe("OAuth CSRF failure diagnostics", () => {
+  let clientId: string;
+  beforeAll(async () => {
+    // Reuse one client while keeping each browser guest and consent independent.
+    clientId = await register();
+  });
+
+  const cases: {
+    name: string;
+    code: string;
+    alter: (fixture: CsrfConsentFixture) => void;
+  }[] = [
+    {
+      name: "missing Origin",
+      code: "CSRF_ORIGIN_MISSING",
+      alter: ({ headers }) => headers.delete("Origin"),
+    },
+    {
+      name: "empty Origin",
+      code: "CSRF_ORIGIN_MISSING",
+      alter: ({ headers }) => headers.set("Origin", ""),
+    },
+    {
+      name: "mismatched Origin before a missing CSRF cookie",
+      code: "CSRF_ORIGIN_MISMATCH",
+      alter: (fixture) => {
+        fixture.headers.set(
+          "Origin",
+          "https://private-origin-sentinel.example",
+        );
+        replaceCsrfCookie(fixture, null);
+      },
+    },
+    {
+      name: "opaque null Origin",
+      code: "CSRF_ORIGIN_NULL",
+      alter: ({ headers }) => headers.set("Origin", "null"),
+    },
+    {
+      name: "mismatched Origin",
+      code: "CSRF_ORIGIN_MISMATCH",
+      alter: ({ headers }) =>
+        headers.set("Origin", "https://private-origin-sentinel.example"),
+    },
+    {
+      name: "cross-site metadata with otherwise matching tokens and Origin",
+      code: "CSRF_CROSS_SITE",
+      alter: ({ headers }) => headers.set("Sec-Fetch-Site", "cross-site"),
+    },
+    {
+      name: "missing OAuth CSRF cookie with a live guest cookie",
+      code: "CSRF_COOKIE_MISSING",
+      alter: (fixture) => replaceCsrfCookie(fixture, null),
+    },
+    {
+      name: "empty OAuth CSRF cookie",
+      code: "CSRF_COOKIE_INVALID",
+      alter: (fixture) => replaceCsrfCookie(fixture, ""),
+    },
+    {
+      name: "malformed OAuth CSRF cookie",
+      code: "CSRF_COOKIE_INVALID",
+      alter: (fixture) => replaceCsrfCookie(fixture, "private-cookie-sentinel"),
+    },
+    {
+      name: "duplicate OAuth CSRF cookies even when values match",
+      code: "CSRF_COOKIE_INVALID",
+      alter: ({ headers, csrf }) =>
+        headers.set(
+          "Cookie",
+          `${headers.get("Cookie")}; __Host-agent_table_oauth_csrf=${csrf}`,
+        ),
+    },
+    {
+      name: "invalid CSRF cookie before a missing form token",
+      code: "CSRF_COOKIE_INVALID",
+      alter: (fixture) => {
+        replaceCsrfCookie(fixture, "private-cookie-sentinel");
+        fixture.body.delete("csrf");
+      },
+    },
+    {
+      name: "missing form token",
+      code: "CSRF_TOKEN_MISSING",
+      alter: ({ body }) => body.delete("csrf"),
+    },
+    {
+      name: "empty form token",
+      code: "CSRF_TOKEN_MISSING",
+      alter: ({ body }) => body.set("csrf", ""),
+    },
+    {
+      name: "malformed form token",
+      code: "CSRF_TOKEN_INVALID",
+      alter: ({ body }) => body.set("csrf", "private-form-sentinel"),
+    },
+    {
+      name: "different valid-format form and cookie tokens",
+      code: "CSRF_TOKEN_MISMATCH",
+      alter: ({ body, csrf }) =>
+        body.set("csrf", (csrf[0] === "A" ? "B" : "A") + csrf.slice(1)),
+    },
+  ];
+
+  it.each(cases)("classifies $name without granting access", async (item) => {
+    const fixture = await csrfConsentFixture(clientId);
+    item.alter(fixture);
+    const response = await exports.default.fetch(`${ORIGIN}/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: fixture.headers,
+      body: fixture.body,
+    });
+    expect(response.status).toBe(403);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Content-Type")).toBe(
+      "text/plain; charset=utf-8",
+    );
+    expect(response.headers.get("Location")).toBeNull();
+    expect(response.headers.getSetCookie()).toEqual([]);
+    const text = await response.text();
+    expect(text).toContain(`CSRF validation failed [${item.code}].`);
+    for (const secret of [
+      fixture.browser.guestId,
+      fixture.browser.session.secret,
+      fixture.csrf,
+      fixture.body.get("handle"),
+      fixture.body.get("binding"),
+      fixture.body.get("csrf"),
+      "private-origin-sentinel",
+      "private-cookie-sentinel",
+      "private-form-sentinel",
+    ]) {
+      if (secret) expect(text).not.toContain(secret);
+    }
+    expect(
+      await fixture.browser.guest.listConnections(
+        fixture.browser.session.sessionId,
+        fixture.browser.session.secret,
+      ),
+    ).toEqual([]);
+    expect(
+      await fixture.browser.guest.validateSession(
+        fixture.browser.session.sessionId,
+        fixture.browser.session.secret,
+      ),
+    ).not.toBeNull();
+  });
+
+  it("keeps ingress and guest authentication ahead of CSRF diagnostics", async () => {
+    const fixture = await csrfConsentFixture(clientId);
+    const oversized = `${fixture.headers.get("Cookie")}; oversized=${"x".repeat(8192)}`;
+    for (const [cookie, status] of [
+      ["", 401],
+      [oversized, 413],
+    ] as const) {
+      const headers = new Headers(fixture.headers);
+      headers.set("Cookie", cookie);
+      headers.delete("Origin");
+      const response = await exports.default.fetch(`${ORIGIN}/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: fixture.body,
+      });
+      expect(response.status).toBe(status);
+      expect(await response.text()).not.toContain("CSRF_");
+      expect(response.headers.get("Location")).toBeNull();
+    }
+    // The handler independently refuses oversized cookies if invoked directly.
+    const response = await handleAuthorize(
+      new Request(`${ORIGIN}/authorize`, {
+        method: "POST",
+        headers: { ...Object.fromEntries(fixture.headers), Cookie: oversized },
+        body: fixture.body,
+      }),
+      env,
+    );
+    expect(response.status).toBe(401);
+    expect(await response.text()).not.toContain("CSRF_");
+    expect(
+      await fixture.browser.guest.listConnections(
+        fixture.browser.session.sessionId,
+        fixture.browser.session.secret,
+      ),
+    ).toEqual([]);
+  });
+
+  it("still approves valid consent when Fetch Metadata is absent", async () => {
+    const fixture = await csrfConsentFixture(clientId);
+    fixture.headers.delete("Sec-Fetch-Site");
+    const response = await exports.default.fetch(`${ORIGIN}/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: fixture.headers,
+      body: fixture.body,
+    });
+    expect(response.status).toBe(302);
+    const redirect = new URL(response.headers.get("Location") ?? ORIGIN);
+    expect(redirect.origin + redirect.pathname).toBe(REDIRECT);
+    expect(redirect.searchParams.get("state")).toBe("synthetic_state");
+    const code = redirect.searchParams.get("code");
+    expect(code).toBeTruthy();
+    const token = await redeem(fixture.clientId, code ?? "", fixture.verifier);
+    expect(token.status).toBe(200);
+    expect((await jsonUrl(token)).access_token).toEqual(expect.any(String));
+  });
+
+  it("logs only the fixed failure category and never reflects private request data", async () => {
+    const fixture = await csrfConsentFixture(clientId);
+    fixture.body.set(
+      "csrf",
+      (fixture.csrf[0] === "A" ? "B" : "A") + fixture.csrf.slice(1),
+    );
+    const captured: unknown[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((value) => {
+      captured.push(value);
+    });
+    try {
+      const response = await handleAuthorize(
+        new Request(`${ORIGIN}/authorize`, {
+          method: "POST",
+          headers: fixture.headers,
+          body: fixture.body,
+        }),
+        env,
+      );
+      expect(response.status).toBe(403);
+      const text = await response.text();
+      const diagnostics = captured.filter(
+        (item) => (item as { kind?: string })?.kind === "oauth_csrf",
+      );
+      expect(diagnostics).toEqual([
+        {
+          schema: "agent-table.telemetry.v1",
+          kind: "oauth_csrf",
+          reason: "CSRF_TOKEN_MISMATCH",
+        },
+      ]);
+      const rendered = text + JSON.stringify(captured);
+      for (const secret of [
+        fixture.browser.guestId,
+        fixture.browser.session.sessionId,
+        fixture.browser.session.secret,
+        fixture.csrf,
+        fixture.body.get("csrf"),
+        fixture.body.get("handle"),
+        fixture.body.get("binding"),
+        fixture.headers.get("Cookie"),
+      ]) {
+        if (secret) expect(rendered).not.toContain(secret);
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("still rejects consent when the telemetry sink throws", async () => {
+    const fixture = await csrfConsentFixture(clientId);
+    fixture.headers.delete("Origin");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {
+      throw Error("Synthetic telemetry failure");
+    });
+    try {
+      const response = await handleAuthorize(
+        new Request(`${ORIGIN}/authorize`, {
+          method: "POST",
+          headers: fixture.headers,
+          body: fixture.body,
+        }),
+        env,
+      );
+      expect(response.status).toBe(403);
+      expect(await response.text()).toContain("[CSRF_ORIGIN_MISSING]");
+      expect(
+        await fixture.browser.guest.listConnections(
+          fixture.browser.session.sessionId,
+          fixture.browser.session.secret,
+        ),
+      ).toEqual([]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("preserves the shared scheme and Origin acceptance rules", () => {
+    for (const url of [
+      "https://agent-table.example/authorize",
+      "http://localhost/authorize",
+      "http://127.0.0.1/authorize",
+      "http://[::1]/authorize",
+    ]) {
+      const request = new Request(url, {
+        method: "POST",
+        headers: { Origin: new URL(url).origin },
+      });
+      expect(sameOriginPostFailure(request)).toBeNull();
+      expect(sameOriginPost(request)).toBe(true);
+    }
+    const insecure = new Request("http://public.example/authorize", {
+      method: "POST",
+      headers: { Origin: "http://public.example" },
+    });
+    expect(sameOriginPostFailure(insecure)).toBe("CSRF_SCHEME_INVALID");
+    expect(sameOriginPost(insecure)).toBe(false);
   });
 });

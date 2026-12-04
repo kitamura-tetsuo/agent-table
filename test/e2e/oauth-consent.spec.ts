@@ -150,3 +150,60 @@ test("browser OAuth approval performs real cross-loopback callback navigation", 
   );
   expect(new URL(page.url()).searchParams.get("code")).toBeTruthy();
 });
+
+test("browser shows a reportable reason when the OAuth CSRF cookie is lost", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/guest");
+  await page.getByRole("button", { name: "Create a new guest" }).click();
+  expect((await page.request.get("/guest/me")).status()).toBe(200);
+
+  const registration = await page.request.post("/oauth/register", {
+    data: {
+      client_name: "Synthetic CSRF diagnostics regression",
+      redirect_uris: [CALLBACK],
+      token_endpoint_auth_method: "none",
+    },
+  });
+  expect(registration.status()).toBe(201);
+  const client = (await registration.json()) as { client_id: string };
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const authorize = new URL(`${ORIGIN}/authorize`);
+  for (const [key, value] of Object.entries({
+    response_type: "code",
+    client_id: client.client_id,
+    redirect_uri: CALLBACK,
+    scope: "tables:read",
+    state: "synthetic-csrf-diagnostics-state",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    resource: `${ORIGIN}/mcp`,
+  })) {
+    authorize.searchParams.set(key, value);
+  }
+
+  const consent = await page.goto(authorize.toString());
+  expect(consent?.status()).toBe(200);
+  const csrf = await page.locator('input[name="csrf"]').inputValue();
+  await context.clearCookies({ name: "__Host-agent_table_oauth_csrf" });
+  // The guest remains authenticated; only the short-lived form cookie is lost.
+  expect((await page.request.get("/guest/me")).status()).toBe(200);
+  const approval = page.waitForResponse(
+    (response) =>
+      response.url() === `${ORIGIN}/authorize` &&
+      response.request().method() === "POST",
+  );
+  await page.getByRole("button", { name: "Allow" }).click();
+
+  const rejected = await approval;
+  expect(rejected.status()).toBe(403);
+  expect(rejected.headers()["cache-control"]).toBe("no-store");
+  expect(rejected.headers().location).toBeUndefined();
+  await expect(page.locator("body")).toContainText(
+    "CSRF validation failed [CSRF_COOKIE_MISSING].",
+  );
+  await expect(page.locator("body")).toContainText("Restart");
+  await expect(page.locator("body")).not.toContainText(csrf);
+});
